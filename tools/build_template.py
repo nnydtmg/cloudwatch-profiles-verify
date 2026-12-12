@@ -14,6 +14,7 @@ FILES = [
     ("/etc/systemd/system/profiles-load.service", "instance/profiles-load.service", "000644"),
     ("/usr/local/bin/profiles-load.sh", "instance/profiles-load.sh", "000755"),
     ("/usr/local/bin/profiles-mode", "instance/profiles-mode", "000755"),
+    ("/usr/local/bin/profiles-trace", "instance/profiles-trace", "000755"),
     ("/usr/local/bin/profiles-status", "instance/profiles-status", "000755"),
     ("/usr/local/bin/profiles-setup.sh", "instance/profiles-setup.sh", "000755"),
 ]
@@ -146,6 +147,13 @@ Resources:
     Properties:
       Roles: [!Ref InstanceRole]
 
+  # ./trace.sh on のときに Java アプリのスパンを入れる（スタックと一緒に消える）
+  SpansLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/${AWS::StackName}/spans"
+      RetentionInDays: 7
+
   Instance:
     Type: AWS::EC2::Instance
     DependsOn: DefaultRoute
@@ -184,6 +192,7 @@ __FILES__
           set -uxo pipefail
           exec > >(tee -a /var/log/profiles-setup.log) 2>&1
           rc=0
+          printf 'REGION=%s\nSPANS_LOG_GROUP=%s\n' "${AWS::Region}" "${SpansLogGroup}" > /etc/profiles-demo.env
           dnf install -y aws-cfn-bootstrap || rc=1
           if [ "$rc" -eq 0 ]; then
             /opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource Instance --region ${AWS::Region} || rc=1
@@ -199,6 +208,8 @@ Outputs:
   ConnectCommand:
     Description: SSM Session Manager で接続（Session Manager plugin が必要。CloudShell なら不要）
     Value: !Sub "aws ssm start-session --target ${Instance} --region ${AWS::Region}"
+  SpansLogGroupName:
+    Value: !Ref SpansLogGroup
   ProfilesConsole:
     Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}"
 '''.replace("__FILES__", files_yaml)

@@ -1,0 +1,37 @@
+#!/bin/bash
+# Java アプリのトレース送信を切り替える。使い方: profiles-trace <on|off> [wall|cpu]（既定 wall）
+# ADOT Java エージェントは、スパンを送らない設定（OTEL_TRACES_EXPORTER=none）でもサンプルにトレース ID とスパン ID を付ける。
+# on にするとスパンも送るので、その ID のトレースを CloudWatch で開けるようになる。
+# cpu は Omni の Analyze profiles 用。Omni は process_cpu のリンクを見るが、既定の構成の process_cpu は eBPF 由来で ID を持たない。
+# スパンは X-Ray の OTLP エンドポイントへ直接送り（SigV4 はエージェントが付ける）、このスタックのロググループに入れる。
+set -euo pipefail
+usage() { echo "usage: profiles-trace <on|off> [wall|cpu]" >&2; exit 2; }
+case "${1:-}" in on|off) ;; *) usage ;; esac
+PROFILER_MODE=${2:-wall}
+case "$PROFILER_MODE" in wall|cpu) ;; *) usage ;; esac
+DROPIN_DIR=/etc/systemd/system/profiles-java.service.d
+if [ "$1" = on ]; then
+  source /etc/profiles-demo.env   # REGION と SPANS_LOG_GROUP（UserData が書く）
+  mkdir -p "$DROPIN_DIR"
+  # OTEL_EXPORTER_OTLP_ENDPOINT / _PROTOCOL（共通の変数）はプロファイルの送り先も変えるので使わない
+  cat > "$DROPIN_DIR/tracing.conf" <<CONF
+[Service]
+Environment=OTEL_TRACES_EXPORTER=otlp
+Environment=OTEL_TRACES_SAMPLER=parentbased_always_on
+Environment=OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf
+Environment=OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://xray.$REGION.amazonaws.com/v1/traces
+Environment=OTEL_EXPORTER_OTLP_TRACES_HEADERS=x-aws-log-group=$SPANS_LOG_GROUP,x-aws-log-stream=profiles-demo-java
+Environment=OTEL_AWS_PROFILER_MODE=$PROFILER_MODE
+CONF
+else
+  rm -f "$DROPIN_DIR/tracing.conf"
+fi
+systemctl daemon-reload
+systemctl restart profiles-java.service
+echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) java tracing -> $1${2:+ ($2)}" | tee -a /var/log/profiles-mode.log
+for i in $(seq 1 30); do
+  curl -sf http://127.0.0.1:8080/health >/dev/null && { echo "profiles-java: ready"; exit 0; }
+  sleep 2
+done
+echo "profiles-java: NOT responding (journalctl -u profiles-java)"
+exit 1
