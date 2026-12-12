@@ -14,6 +14,8 @@ for p in java:8080 python:8081 node:8082; do
 done
 echo "== ADOT Java profiler"
 journalctl -u profiles-java --no-pager | grep -m1 'Started async-profiler' || echo "not started yet"
+echo "== Java span export (trace-to-profile)"
+[ -f /etc/systemd/system/profiles-java.service.d/tracing.conf ] && echo "on" || echo "off"
 echo "== eBPF profiler (last lines)"
 journalctl -u otelcol-ebpf-profiler --no-pager -n 5
 echo "== mode changes (UTC)"

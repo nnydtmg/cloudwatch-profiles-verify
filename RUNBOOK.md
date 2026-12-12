@@ -54,8 +54,44 @@
 - 公式は「約 2% の CPU オーバーヘッド」。厳密な計測でない旨を明記して、プロファイラを止めた時の CPUUtilization と比べる
   （Java は `OTEL_AWS_PROFILER_ENABLED=false`、eBPF は `systemctl stop otelcol-ebpf-profiler`）
 
-### シナリオ E（任意）
-- **トレースとの連携**：今は `OTEL_TRACES_EXPORTER=none`。試す場合は公式手順でトレースの送り先を確認してから
+### シナリオ E：トレースからプロファイルにたどる（Java のみ）
+
+確認日：2026-12-12（us-east-1 と us-west-2、t4g.medium、ADOT 2.32.0）
+
+**紐付けに CloudWatch Omni は必須ではない。** Omni のスペースがなく Transaction Search も無効な us-west-2 でも、
+クエリ API とコンソールの両方で 1 つのトレースに絞り込めた。Omni が要るのは、トレースの画面から直接プロファイルへ移る操作。
+
+```bash
+./trace.sh on          # Java アプリを再起動し、スパンも送る
+./mode.sh java slow
+# 5 分ほど待つ
+./spans.sh alloc       # 紐付いたスパンとトレース ID
+./mode.sh java fast
+./trace.sh off
+```
+- トレース ID とスパン ID をサンプルに付けるのは **ADOT Java エージェントだけ**。eBPF profiler と async-profiler 単体は付けないので、
+  Python・Node.js は 1 つのトレースに絞ったプロファイルを見られない
+- `trace.sh off`（`OTEL_TRACES_EXPORTER=none`）でも、スパンの作成とサンプルへの ID の記録は続く。止まるのはスパンの送信だけ。
+  そのため off でも `spans.sh` に ID は出るが、対応するトレースは CloudWatch にない
+- CloudWatch コンソール（Omni 不要）：プロファイル画面の Label に `__trace_id__`、値にトレース ID を入力して実行する。
+  入力候補に出ず、公式ドキュメントでも見つからないラベルなので、変わる可能性がある。
+  リクエストの種類で絞るなら「その他のサンプルラベル」の `operation`（`GET /api/report` など）
+- CloudWatch Omni：トレースを開き、**Analyze** → **Analyze profiles**。紐付いていればそのトレースのサンプルだけの
+  フレームグラフが開き、紐付いていなければ Omni エージェントがその時間帯のプロファイルを分析する
+- Omni で 1 トレースの画面を開くには `./trace.sh on cpu` にする。既定の `wall` では、`wall` とメモリにリンクがあっても
+  エージェントの分析になった。Omni は `process_cpu` のリンクを見ていると推測している（既定の構成の `process_cpu` は
+  eBPF 由来で ID を持たない）。`cpu` の間は `wall` が取れない
+- Omni の設定はアカウントに残る（ドメイン、スペース、IAM ロール、AWS Config のサービスリンクレコーダー、Transaction Search など）。
+  `./destroy.sh` では消えない。内容は README の「アカウントで 1 度だけの設定」を参照
+- `spans.sh` は `SelectHeatmap` API を使う（コンソールにヒートマップはない）。実行するユーザーに `cloudwatch:GetProfileRecords` が必要
+- `wall` では sleep する `/api/wait` のスパンも上位に来る。`/api/report` を探すなら `alloc`
+  （slow では、1 リクエストあたり 80 MB 前後を割り当てる `/api/report` が `alloc` の上位に並んだ）
+- スパンはスタックのロググループ（既定 `/cw-profiles-verify/spans`、保持 7 日）に入る。アカウント全体の設定である
+  Transaction Search は有効にしない。ロググループは Logs Insights で検索できる：
+  `fields @timestamp, name, traceId, durationNano | sort durationNano desc | limit 20`
+- 以前の版で作ったスタックにはロググループと設定ファイルがないので、`./destroy.sh` してから作り直す
+
+### シナリオ F（任意）
 - **Claude Code から読む**：FAQ に「Claude Code などが CloudWatch MCP server 経由でプロファイルを読める」とあります。
   slow 期間の原因関数を Claude Code に探させることもできそうです（未検証）
 
@@ -66,6 +102,7 @@
 - [ ] Java の memory の Top Functions
 - [ ] Python と Node.js の on-CPU フレームグラフ
 - [ ] 差分ビュー（3 ランタイムそれぞれ）
+- [ ] トレースから開いたフレームグラフ（Java、シナリオ E）
 - [ ] （任意）東京リージョンのコンソール表示
 
 ## 4. うまく動かないとき
@@ -74,6 +111,9 @@
 - セットアップのログは インスタンスの `/var/log/profiles-setup.log`（Session Manager で接続して確認）
 - セットアップが失敗するとスタック作成も失敗し、自動で削除（ロールバック）されます。
   原因を調べたいときは deploy.sh の `aws cloudformation deploy` に `--disable-rollback` を付けて作り直す
+- `./spans.sh` が空のとき：Java アプリの起動から 3 分ほど待つ
+- トレースが見つからないとき：`./status.sh` の Java span export が on か、ロググループにスパンが届いているかを確認。
+  スパンがなければ インスタンスの `journalctl -u profiles-java` でエクスポートのエラーを見る
 - プロファイルは最初の 60 秒の区切りのあとに届くので、作成後 2〜3 分は待つ
 
 ## 参考（公式）
@@ -82,4 +122,7 @@
 - Profile your application: https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Profiles-publish-generate.html
 - Send profiles to CloudWatch: https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Profiles-publish-emit.html
 - Profile a Java application on Amazon EC2: https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Profiles-getting-started-ec2.html
+- Go from a trace to a profile: https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/omni-profiles-traces.html
+- Find costly spans with a heatmap: https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Profiles-query-heatmap.html
+- Sending spans to your own log group: https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Transaction-Search-custom-log-group.html
 - OpenTelemetry eBPF profiler: https://github.com/open-telemetry/opentelemetry-ebpf-profiler
