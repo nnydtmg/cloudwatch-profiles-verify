@@ -1,0 +1,23 @@
+[Unit]
+Description=CloudWatch Profiles demo app (Java, ADOT Java agent)
+After=network-online.target amazon-cloudwatch-agent.service
+
+[Service]
+User=profiles
+WorkingDirectory=/opt/profiles-demo/java
+Environment=PORT=8080
+Environment=OTEL_SERVICE_NAME=profiles-demo-java
+Environment=OTEL_RESOURCE_ATTRIBUTES=deployment.environment=advent-calendar
+Environment=OTEL_AWS_PROFILER_ENABLED=true
+Environment=OTEL_AWS_PROFILER_MEMORY_ENABLED=true
+Environment=OTEL_AWS_PROFILER_DATA_DIR=/opt/profiles-demo/java/profiler-data
+Environment=OTEL_TRACES_EXPORTER=none
+Environment=OTEL_METRICS_EXPORTER=none
+Environment=OTEL_LOGS_EXPORTER=none
+# eBPF profiler から見たときの名前（ADOT のデータと分けるため別名）
+Environment=PROFILES_SERVICE_NAME=profiles-demo-java-ebpf
+ExecStart=/usr/bin/java -javaagent:/opt/aws-opentelemetry-agent/aws-opentelemetry-agent.jar -cp /opt/profiles-demo/java/classes ProfilesDemo
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

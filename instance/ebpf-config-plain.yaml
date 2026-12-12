@@ -1,0 +1,12 @@
+# processor なしの設定（AWS ドキュメントの例と同じ形）
+receivers:
+  profiling:
+    include_env_vars: PROFILES_SERVICE_NAME
+exporters:
+  otlp_http:
+    profiles_endpoint: http://localhost:4318/v1development/profiles
+service:
+  pipelines:
+    profiles:
+      receivers: [profiling]
+      exporters: [otlp_http]

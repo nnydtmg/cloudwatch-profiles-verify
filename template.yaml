@@ -1,0 +1,730 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CloudWatch Profiles (public preview) verification environment for the AWS Community Builders
+  advent calendar article. One EC2 instance (Amazon Linux 2023) with the CloudWatch agent,
+  a Java app profiled by the ADOT Java agent, and Python / Node.js apps profiled by the
+  OpenTelemetry eBPF profiler, all under constant load. No inbound access. Delete the stack
+  when you finish.
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t4g.medium
+    AllowedValues: [t4g.medium, t4g.large, t3.medium, t3.large]
+    Description: t4g は arm64、t3 は x86_64。AMI は自動で合わせます。
+
+Mappings:
+  AmiByInstanceType:
+    t4g.medium: { Name: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 }
+    t4g.large:  { Name: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 }
+    t3.medium:  { Name: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 }
+    t3.large:   { Name: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 }
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.80.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: cw-profiles-verify }]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: cw-profiles-verify }]
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.80.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: cw-profiles-verify-public }]
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: cw-profiles-verify }]
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref RouteTable
+
+  InstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: No inbound. Outbound only (packages, CloudWatch, SSM).
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags: [{ Key: Name, Value: cw-profiles-verify }]
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # cloudwatch:PutProfileRecords を含む
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+        # Session Manager と Run Command（mode.sh / status.sh）用
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: cfn-init-and-signal
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudformation:DescribeStackResource
+                  - cloudformation:SignalResource
+                Resource: !Ref AWS::StackId
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  Instance:
+    Type: AWS::EC2::Instance
+    DependsOn: DefaultRoute
+    CreationPolicy:
+      # セットアップが終わってからスタック作成を完了にする
+      ResourceSignal:
+        Count: 1
+        Timeout: PT30M
+    Metadata:
+      AWS::CloudFormation::Init:
+        config:
+          files:
+              /opt/profiles-demo/java/ProfilesDemo.java:
+                mode: "000644"
+                owner: root
+                group: root
+                content: |
+                  // CloudWatch Profiles 検証用のサンプル HTTP サーバー（依存ライブラリなし、Java 21）
+                  //
+                  // エンドポイント
+                  //   GET /api/report  CPU とメモリを使う処理。モードで実装が変わる
+                  //   GET /api/wait    I/O 待ちを模した sleep（wall-clock で SLEEPING として見える）
+                  //   GET /health      ヘルスチェック
+                  //
+                  // モード切り替え（再起動不要）
+                  //   MODE_FILE（既定 /opt/profiles-demo/java/mode）の中身が "slow" なら非効率な実装、
+                  //   それ以外は効率的な実装を使う。差分ビューで「問題期間」と「平常時」を比べるため。
+                  import com.sun.net.httpserver.HttpExchange;
+                  import com.sun.net.httpserver.HttpServer;
+
+                  import java.io.IOException;
+                  import java.io.OutputStream;
+                  import java.net.InetSocketAddress;
+                  import java.nio.charset.StandardCharsets;
+                  import java.nio.file.Files;
+                  import java.nio.file.Path;
+                  import java.util.ArrayList;
+                  import java.util.List;
+                  import java.util.concurrent.Executors;
+                  import java.util.concurrent.ThreadLocalRandom;
+                  import java.util.regex.Matcher;
+                  import java.util.regex.Pattern;
+
+                  public class ProfilesDemo {
+
+                      private static final Path MODE_FILE =
+                              Path.of(System.getenv().getOrDefault("MODE_FILE", "/opt/profiles-demo/java/mode"));
+                      private static final Pattern ORDER_LINE = Pattern.compile("order-(\\d+):(\\d+)");
+
+                      public static void main(String[] args) throws IOException {
+                          int port = Integer.parseInt(System.getenv().getOrDefault("PORT", "8080"));
+                          HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
+                          server.createContext("/api/report", ex -> respond(ex, report()));
+                          server.createContext("/api/wait", ex -> respond(ex, waitForBackend()));
+                          server.createContext("/health", ex -> respond(ex, "ok"));
+                          server.setExecutor(Executors.newFixedThreadPool(8));
+                          server.start();
+                          System.out.println("profiles-demo listening on 127.0.0.1:" + port);
+                      }
+
+                      static boolean slowMode() {
+                          try {
+                              return Files.readString(MODE_FILE).trim().equals("slow");
+                          } catch (IOException e) {
+                              return false;
+                          }
+                      }
+
+                      // ---- /api/report -------------------------------------------------------
+
+                      static String report() {
+                          List<String> lines = generateOrders(3_000);
+                          long total = slowMode() ? sumOrdersSlow(lines) : sumOrdersFast(lines);
+                          String csv = slowMode() ? buildCsvSlow(lines) : buildCsvFast(lines);
+                          return "total=" + total + " csvLength=" + csv.length();
+                      }
+
+                      static List<String> generateOrders(int n) {
+                          List<String> lines = new ArrayList<>(n);
+                          ThreadLocalRandom r = ThreadLocalRandom.current();
+                          for (int i = 0; i < n; i++) {
+                              lines.add("order-" + i + ":" + r.nextInt(1, 10_000));
+                          }
+                          return lines;
+                      }
+
+                      // 非効率：1行ごとに正規表現をコンパイルする
+                      static long sumOrdersSlow(List<String> lines) {
+                          long total = 0;
+                          for (String line : lines) {
+                              Matcher m = Pattern.compile("order-(\\d+):(\\d+)").matcher(line);
+                              if (m.matches()) total += Long.parseLong(m.group(2));
+                          }
+                          return total;
+                      }
+
+                      // 効率的：コンパイル済みの Pattern を使い回す
+                      static long sumOrdersFast(List<String> lines) {
+                          long total = 0;
+                          for (String line : lines) {
+                              Matcher m = ORDER_LINE.matcher(line);
+                              if (m.matches()) total += Long.parseLong(m.group(2));
+                          }
+                          return total;
+                      }
+
+                      // 非効率：String の + 連結でループ（大量のアロケーション）
+                      static String buildCsvSlow(List<String> lines) {
+                          String csv = "";
+                          for (String line : lines) {
+                              csv = csv + line.replace(':', ',') + "\n";
+                          }
+                          return csv;
+                      }
+
+                      // 効率的：StringBuilder を使う
+                      static String buildCsvFast(List<String> lines) {
+                          StringBuilder sb = new StringBuilder(lines.size() * 16);
+                          for (String line : lines) {
+                              sb.append(line.replace(':', ',')).append('\n');
+                          }
+                          return sb.toString();
+                      }
+
+                      // ---- /api/wait ---------------------------------------------------------
+
+                      static String waitForBackend() {
+                          try {
+                              Thread.sleep(ThreadLocalRandom.current().nextInt(50, 200)); // 外部 API 待ちのつもり
+                          } catch (InterruptedException e) {
+                              Thread.currentThread().interrupt();
+                          }
+                          return "waited";
+                      }
+
+                      // ---- helper ------------------------------------------------------------
+
+                      static void respond(HttpExchange ex, String body) throws IOException {
+                          byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                          ex.sendResponseHeaders(200, bytes.length);
+                          try (OutputStream os = ex.getResponseBody()) {
+                              os.write(bytes);
+                          }
+                      }
+                  }
+              /opt/profiles-demo/python/app.py:
+                mode: "000644"
+                owner: root
+                group: root
+                content: |
+                  """CloudWatch Profiles demo app (Python). Standard library only.
+
+                  GET /api/report : CPU-bound work. The mode file switches between a slow and a fast version.
+                  GET /api/wait   : waits 50-200 ms (I/O wait; on-CPU profilers do not see it).
+                  GET /health     : health check.
+                  """
+                  import os
+                  import random
+                  import time
+                  from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+                  PORT = int(os.environ.get("PORT", "8081"))
+                  MODE_FILE = os.environ.get("MODE_FILE", "/opt/profiles-demo/python/mode")
+
+
+                  def is_slow_mode():
+                      try:
+                          with open(MODE_FILE) as f:
+                              return f.read().strip() == "slow"
+                      except OSError:
+                          return False
+
+
+                  def generate_orders(n):
+                      return [(f"order-{i}", f"customer-{random.randrange(2000)}", random.randrange(1, 10000)) for i in range(n)]
+
+
+                  def unique_customers_slow(orders):
+                      # Deliberately slow: membership test on a list is O(n), so the loop is O(n^2).
+                      seen = []
+                      for _, customer, _ in orders:
+                          if customer not in seen:
+                              seen.append(customer)
+                      return seen
+
+
+                  def unique_customers_fast(orders):
+                      return list(dict.fromkeys(customer for _, customer, _ in orders))
+
+
+                  def build_report(slow):
+                      orders = generate_orders(4000)
+                      customers = unique_customers_slow(orders) if slow else unique_customers_fast(orders)
+                      total = sum(amount for _, _, amount in orders)
+                      return f"customers={len(customers)} total={total}\n"
+
+
+                  class Handler(BaseHTTPRequestHandler):
+                      def do_GET(self):
+                          if self.path.startswith("/api/report"):
+                              body = build_report(is_slow_mode())
+                          elif self.path.startswith("/api/wait"):
+                              time.sleep(random.uniform(0.05, 0.2))
+                              body = "waited\n"
+                          elif self.path.startswith("/health"):
+                              body = "ok\n"
+                          else:
+                              self.send_error(404)
+                              return
+                          data = body.encode()
+                          self.send_response(200)
+                          self.send_header("Content-Type", "text/plain")
+                          self.send_header("Content-Length", str(len(data)))
+                          self.end_headers()
+                          self.wfile.write(data)
+
+                      def log_message(self, *args):
+                          pass
+
+
+                  if __name__ == "__main__":
+                      ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+              /opt/profiles-demo/node/app.js:
+                mode: "000644"
+                owner: root
+                group: root
+                content: |
+                  // CloudWatch Profiles demo app (Node.js). Built-in modules only.
+                  //
+                  // GET /api/report : CPU-bound work. The mode file switches between a slow and a fast version.
+                  // GET /api/wait   : waits 50-200 ms (I/O wait; on-CPU profilers do not see it).
+                  // GET /health     : health check.
+                  'use strict';
+                  const http = require('http');
+                  const fs = require('fs');
+
+                  const PORT = Number(process.env.PORT || 8082);
+                  const MODE_FILE = process.env.MODE_FILE || '/opt/profiles-demo/node/mode';
+
+                  function isSlowMode() {
+                    try {
+                      return fs.readFileSync(MODE_FILE, 'utf8').trim() === 'slow';
+                    } catch (e) {
+                      return false;
+                    }
+                  }
+
+                  function generateOrders(n) {
+                    const orders = [];
+                    for (let i = 0; i < n; i++) {
+                      orders.push({
+                        id: `order-${i}`,
+                        customer: `customer-${Math.floor(Math.random() * 2000)}`,
+                        amount: 1 + Math.floor(Math.random() * 9999),
+                      });
+                    }
+                    return orders;
+                  }
+
+                  // Deliberately slow: Array.includes is O(n), so the loop is O(n^2).
+                  function uniqueCustomersSlow(orders) {
+                    const seen = [];
+                    for (const o of orders) {
+                      if (!seen.includes(o.customer)) seen.push(o.customer);
+                    }
+                    return seen;
+                  }
+
+                  function uniqueCustomersFast(orders) {
+                    return [...new Set(orders.map((o) => o.customer))];
+                  }
+
+                  function buildReport(slow) {
+                    const orders = generateOrders(4000);
+                    const customers = slow ? uniqueCustomersSlow(orders) : uniqueCustomersFast(orders);
+                    const total = orders.reduce((sum, o) => sum + o.amount, 0);
+                    return `customers=${customers.length} total=${total}\n`;
+                  }
+
+                  http
+                    .createServer((req, res) => {
+                      if (req.url.startsWith('/api/report')) {
+                        res.end(buildReport(isSlowMode()));
+                      } else if (req.url.startsWith('/api/wait')) {
+                        setTimeout(() => res.end('waited\n'), 50 + Math.random() * 150);
+                      } else if (req.url.startsWith('/health')) {
+                        res.end('ok\n');
+                      } else {
+                        res.statusCode = 404;
+                        res.end();
+                      }
+                    })
+                    .listen(PORT, '127.0.0.1');
+              /etc/otelcol-ebpf-profiler/config.yaml:
+                mode: "000644"
+                owner: root
+                group: root
+                content: |
+                  # OpenTelemetry eBPF profiler -> 同じホストの CloudWatch エージェント
+                  # PROFILES_SERVICE_NAME 環境変数を持つプロセスにだけ service.name を付ける（ほかは unknown_service）
+                  receivers:
+                    profiling:
+                      include_env_vars: PROFILES_SERVICE_NAME
+                  processors:
+                    resource/service_name:
+                      attributes:
+                        - key: service.name
+                          from_attribute: process.environment_variable.PROFILES_SERVICE_NAME
+                          action: insert
+                  exporters:
+                    otlp_http:
+                      profiles_endpoint: http://localhost:4318/v1development/profiles
+                  service:
+                    pipelines:
+                      profiles:
+                        receivers: [profiling]
+                        processors: [resource/service_name]
+                        exporters: [otlp_http]
+              /etc/otelcol-ebpf-profiler/config-plain.yaml:
+                mode: "000644"
+                owner: root
+                group: root
+                content: |
+                  # processor なしの設定（AWS ドキュメントの例と同じ形）
+                  receivers:
+                    profiling:
+                      include_env_vars: PROFILES_SERVICE_NAME
+                  exporters:
+                    otlp_http:
+                      profiles_endpoint: http://localhost:4318/v1development/profiles
+                  service:
+                    pipelines:
+                      profiles:
+                        receivers: [profiling]
+                        exporters: [otlp_http]
+              /etc/systemd/system/profiles-java.service:
+                mode: "000644"
+                owner: root
+                group: root
+                content: |
+                  [Unit]
+                  Description=CloudWatch Profiles demo app (Java, ADOT Java agent)
+                  After=network-online.target amazon-cloudwatch-agent.service
+
+                  [Service]
+                  User=profiles
+                  WorkingDirectory=/opt/profiles-demo/java
+                  Environment=PORT=8080
+                  Environment=OTEL_SERVICE_NAME=profiles-demo-java
+                  Environment=OTEL_RESOURCE_ATTRIBUTES=deployment.environment=advent-calendar
+                  Environment=OTEL_AWS_PROFILER_ENABLED=true
+                  Environment=OTEL_AWS_PROFILER_MEMORY_ENABLED=true
+                  Environment=OTEL_AWS_PROFILER_DATA_DIR=/opt/profiles-demo/java/profiler-data
+                  Environment=OTEL_TRACES_EXPORTER=none
+                  Environment=OTEL_METRICS_EXPORTER=none
+                  Environment=OTEL_LOGS_EXPORTER=none
+                  # eBPF profiler から見たときの名前（ADOT のデータと分けるため別名）
+                  Environment=PROFILES_SERVICE_NAME=profiles-demo-java-ebpf
+                  ExecStart=/usr/bin/java -javaagent:/opt/aws-opentelemetry-agent/aws-opentelemetry-agent.jar -cp /opt/profiles-demo/java/classes ProfilesDemo
+                  Restart=always
+
+                  [Install]
+                  WantedBy=multi-user.target
+              /etc/systemd/system/profiles-python.service:
+                mode: "000644"
+                owner: root
+                group: root
+                content: |
+                  [Unit]
+                  Description=CloudWatch Profiles demo app (Python, profiled by eBPF)
+                  After=network-online.target
+
+                  [Service]
+                  User=profiles
+                  WorkingDirectory=/opt/profiles-demo/python
+                  Environment=PORT=8081
+                  Environment=PROFILES_SERVICE_NAME=profiles-demo-python
+                  ExecStart=/usr/bin/python3 /opt/profiles-demo/python/app.py
+                  Restart=always
+
+                  [Install]
+                  WantedBy=multi-user.target
+              /etc/systemd/system/profiles-node.service:
+                mode: "000644"
+                owner: root
+                group: root
+                content: |
+                  [Unit]
+                  Description=CloudWatch Profiles demo app (Node.js, profiled by eBPF)
+                  After=network-online.target
+
+                  [Service]
+                  User=profiles
+                  WorkingDirectory=/opt/profiles-demo/node
+                  Environment=PORT=8082
+                  Environment=PROFILES_SERVICE_NAME=profiles-demo-node
+                  ExecStart=/usr/local/bin/profiles-node /opt/profiles-demo/node/app.js
+                  Restart=always
+
+                  [Install]
+                  WantedBy=multi-user.target
+              /etc/systemd/system/otelcol-ebpf-profiler.service:
+                mode: "000644"
+                owner: root
+                group: root
+                content: |
+                  [Unit]
+                  Description=OpenTelemetry eBPF profiler (all processes on this host)
+                  After=network-online.target amazon-cloudwatch-agent.service
+
+                  [Service]
+                  # eBPF を使うため root で動かす（このホストの全プロセスのメモリと環境変数を読める）
+                  ExecStart=/opt/otelcol-ebpf-profiler/otelcol-ebpf-profiler --config /etc/otelcol-ebpf-profiler/config.yaml --feature-gates=+service.profilesSupport
+                  Restart=on-failure
+                  RestartSec=10
+
+                  [Install]
+                  WantedBy=multi-user.target
+              /etc/systemd/system/profiles-load.service:
+                mode: "000644"
+                owner: root
+                group: root
+                content: |
+                  [Unit]
+                  Description=Load generator for the profiles demo apps
+                  After=profiles-java.service profiles-python.service profiles-node.service
+
+                  [Service]
+                  ExecStartPre=/bin/sleep 15
+                  ExecStart=/usr/local/bin/profiles-load.sh
+                  Restart=always
+
+                  [Install]
+                  WantedBy=multi-user.target
+              /usr/local/bin/profiles-load.sh:
+                mode: "000755"
+                owner: root
+                group: root
+                content: |
+                  #!/bin/bash
+                  # 3 つのアプリに負荷をかけ続ける
+                  while true; do
+                    for port in 8080 8081 8082; do
+                      curl -s -o /dev/null "http://127.0.0.1:$port/api/report"
+                      curl -s -o /dev/null "http://127.0.0.1:$port/api/wait"
+                    done
+                    sleep 0.2
+                  done
+              /usr/local/bin/profiles-mode:
+                mode: "000755"
+                owner: root
+                group: root
+                content: |
+                  #!/bin/bash
+                  # 使い方: profiles-mode <java|python|node|all> <slow|fast>
+                  # 時刻（UTC）を /var/log/profiles-mode.log に残すので、差分ビューで比べる時間帯の確認に使える
+                  set -euo pipefail
+                  usage() { echo "usage: profiles-mode <java|python|node|all> <slow|fast>" >&2; exit 2; }
+                  [ $# -eq 2 ] || usage
+                  case "$2" in slow|fast) ;; *) usage ;; esac
+                  case "$1" in all) RUNTIMES="java python node" ;; java|python|node) RUNTIMES=$1 ;; *) usage ;; esac
+                  for rt in $RUNTIMES; do
+                    echo "$2" > "/opt/profiles-demo/$rt/mode"
+                    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $rt -> $2" | tee -a /var/log/profiles-mode.log
+                  done
+              /usr/local/bin/profiles-status:
+                mode: "000755"
+                owner: root
+                group: root
+                content: |
+                  #!/bin/bash
+                  # 検証環境の状態をまとめて表示する
+                  echo "== services"
+                  for s in amazon-cloudwatch-agent profiles-java profiles-python profiles-node otelcol-ebpf-profiler profiles-load; do
+                    printf '%-26s %s\n' "$s" "$(systemctl is-active "$s")"
+                  done
+                  echo "== CloudWatch agent profiles pipeline"
+                  grep -q 'profiles/otlp' /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.yaml && echo "profiles/otlp: yes" || echo "profiles/otlp: NO"
+                  echo "== apps (/api/report response time)"
+                  for p in java:8080 python:8081 node:8082; do
+                    rt=${p%%:*}; port=${p##*:}
+                    printf '%-7s mode=%-5s %ss\n' "$rt" "$(cat /opt/profiles-demo/$rt/mode 2>/dev/null)" \
+                      "$(curl -s -o /dev/null -w '%{time_total}' "http://127.0.0.1:$port/api/report")"
+                  done
+                  echo "== ADOT Java profiler"
+                  journalctl -u profiles-java --no-pager | grep -m1 'Started async-profiler' || echo "not started yet"
+                  echo "== eBPF profiler (last lines)"
+                  journalctl -u otelcol-ebpf-profiler --no-pager -n 5
+                  echo "== mode changes (UTC)"
+                  tail -n 10 /var/log/profiles-mode.log 2>/dev/null || echo "none"
+              /usr/local/bin/profiles-setup.sh:
+                mode: "000755"
+                owner: root
+                group: root
+                content: |
+                  #!/bin/bash
+                  # CloudWatch Profiles 検証環境のセットアップ（Amazon Linux 2023、cfn-init が置いたファイルを使う）
+                  set -euxo pipefail
+
+                  TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+                  REGION=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/region)
+                  ARCH=$(uname -m); [ "$ARCH" = "aarch64" ] && PKGARCH=arm64 || PKGARCH=amd64
+
+                  # 1. パッケージ（Java 21、Python 3、Node.js、CloudWatch エージェント）
+                  dnf install -y amazon-cloudwatch-agent java-21-amazon-corretto-devel python3
+                  dnf install -y nodejs22 || dnf install -y nodejs20 || dnf install -y nodejs
+                  NODE_BIN=$(ls /usr/bin/node-2[0-9] 2>/dev/null | sort -V | tail -n 1 || true)
+                  [ -n "$NODE_BIN" ] || NODE_BIN=$(command -v node)
+                  ln -sf "$NODE_BIN" /usr/local/bin/profiles-node
+
+                  # 2. CloudWatch エージェント（profiles には 1.300075.0 以降。OTLP は 127.0.0.1 だけで受ける）
+                  cat > /opt/aws/amazon-cloudwatch-agent/etc/profiles-verify.json <<JSON
+                  {
+                    "agent": { "region": "$REGION" },
+                    "opentelemetry": { "collect": { "otlp": { "http_endpoint": "127.0.0.1:4318" } } }
+                  }
+                  JSON
+                  CTL=/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl
+                  $CTL -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/profiles-verify.json
+                  sleep 5
+                  if ! grep -q 'profiles/otlp' /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.yaml; then
+                    echo "dnf の CloudWatch エージェントは profiles 非対応のため、S3 の最新版に入れ替えます"
+                    curl -sSfLo /tmp/amazon-cloudwatch-agent.rpm "https://amazoncloudwatch-agent.s3.amazonaws.com/amazon_linux/$PKGARCH/latest/amazon-cloudwatch-agent.rpm"
+                    rpm -U /tmp/amazon-cloudwatch-agent.rpm
+                    $CTL -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/profiles-verify.json
+                    sleep 5
+                  fi
+                  grep -q 'profiles/otlp' /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.yaml
+
+                  # 3. ADOT Java エージェント（2.32.0 以降が async-profiler を内蔵）
+                  ADOT_VERSION=v2.32.0
+                  mkdir -p /opt/aws-opentelemetry-agent
+                  cd /opt/aws-opentelemetry-agent
+                  curl -sSfLo aws-opentelemetry-agent.jar "https://github.com/aws-observability/aws-otel-java-instrumentation/releases/download/$ADOT_VERSION/aws-opentelemetry-agent.jar"
+                  curl -sSfL "https://github.com/aws-observability/aws-otel-java-instrumentation/releases/download/$ADOT_VERSION/aws-opentelemetry-agent.jar.sha256" | sha256sum -c -
+
+                  # 4. OpenTelemetry eBPF profiler（Python・Node.js など Java 以外はこれで取る）
+                  EBPF_VERSION=0.167.0
+                  case "$PKGARCH" in
+                    arm64) EBPF_SHA256=1a913539e49955df8203c582a920bd0bf93f7073810d05b52406f89f2d490e98 ;;
+                    amd64) EBPF_SHA256=ad2438b131be927080bb9674f32580af43224bbdb440ef24c840912427a2fe53 ;;
+                  esac
+                  mkdir -p /opt/otelcol-ebpf-profiler
+                  curl -sSfLo /tmp/otelcol-ebpf-profiler.tar.gz "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v$EBPF_VERSION/otelcol-ebpf-profiler_${EBPF_VERSION}_linux_$PKGARCH.tar.gz"
+                  echo "$EBPF_SHA256  /tmp/otelcol-ebpf-profiler.tar.gz" | sha256sum -c -
+                  tar xzf /tmp/otelcol-ebpf-profiler.tar.gz -C /opt/otelcol-ebpf-profiler otelcol-ebpf-profiler
+                  EBPF=/opt/otelcol-ebpf-profiler/otelcol-ebpf-profiler
+                  # service.name を付ける processor が profiles に未対応なら、付けない設定に切り替える
+                  if ! $EBPF validate --config /etc/otelcol-ebpf-profiler/config.yaml --feature-gates=+service.profilesSupport; then
+                    echo "resource processor が使えないため、service.name なしの設定に切り替えます（unknown_service に入ります）"
+                    cp /etc/otelcol-ebpf-profiler/config-plain.yaml /etc/otelcol-ebpf-profiler/config.yaml
+                  fi
+
+                  # 5. サンプルアプリ（Java はコンパイルしておき、起動時のコンパイルのフレームを出さない）
+                  useradd --system --home /opt/profiles-demo --shell /sbin/nologin profiles || true
+                  mkdir -p /opt/profiles-demo/java/classes /opt/profiles-demo/java/profiler-data
+                  javac -d /opt/profiles-demo/java/classes /opt/profiles-demo/java/ProfilesDemo.java
+                  for rt in java python node; do echo fast > /opt/profiles-demo/$rt/mode; done
+                  chown -R profiles:profiles /opt/profiles-demo
+                  chmod 644 /opt/profiles-demo/*/mode
+
+                  # 6. 起動
+                  systemctl daemon-reload
+                  systemctl enable --now profiles-java.service profiles-python.service profiles-node.service
+                  systemctl enable --now otelcol-ebpf-profiler.service || echo "WARN: eBPF profiler did not start"
+                  systemctl enable --now profiles-load.service
+
+                  # 7. 3 つのアプリが応答するまで待つ（応答しなければスタック作成を失敗させる）
+                  for port in 8080 8081 8082; do
+                    for i in $(seq 1 60); do
+                      curl -sf "http://127.0.0.1:$port/health" >/dev/null && break
+                      [ "$i" -eq 60 ] && { echo "app on port $port did not start"; exit 1; }
+                      sleep 2
+                    done
+                  done
+                  /usr/local/bin/profiles-status || true
+                  echo "SETUP COMPLETE"
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Sub
+        - "{{resolve:ssm:${AmiName}}}"
+        - AmiName: !FindInMap [AmiByInstanceType, !Ref InstanceType, Name]
+      IamInstanceProfile: !Ref InstanceProfile
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds: [!Ref InstanceSecurityGroup]
+      # 負荷が続いても CPU クレジットの追加料金が出ないよう standard にする
+      CreditSpecification:
+        CPUCredits: standard
+      MetadataOptions:
+        HttpTokens: required
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 20, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+      Tags:
+        - { Key: Name, Value: cw-profiles-verify }
+        - { Key: Project, Value: cw-profiles-verify }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -uxo pipefail
+          exec > >(tee -a /var/log/profiles-setup.log) 2>&1
+          rc=0
+          dnf install -y aws-cfn-bootstrap || rc=1
+          if [ "$rc" -eq 0 ]; then
+            /opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource Instance --region ${AWS::Region} || rc=1
+          fi
+          if [ "$rc" -eq 0 ]; then
+            /usr/local/bin/profiles-setup.sh || rc=1
+          fi
+          /opt/aws/bin/cfn-signal -e "$rc" --stack ${AWS::StackName} --resource Instance --region ${AWS::Region}
+
+Outputs:
+  InstanceId:
+    Value: !Ref Instance
+  ConnectCommand:
+    Description: SSM Session Manager で接続（Session Manager plugin が必要。CloudShell なら不要）
+    Value: !Sub "aws ssm start-session --target ${Instance} --region ${AWS::Region}"
+  ProfilesConsole:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}"

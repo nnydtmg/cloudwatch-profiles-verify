@@ -1,0 +1,12 @@
+[Unit]
+Description=OpenTelemetry eBPF profiler (all processes on this host)
+After=network-online.target amazon-cloudwatch-agent.service
+
+[Service]
+# eBPF を使うため root で動かす（このホストの全プロセスのメモリと環境変数を読める）
+ExecStart=/opt/otelcol-ebpf-profiler/otelcol-ebpf-profiler --config /etc/otelcol-ebpf-profiler/config.yaml --feature-gates=+service.profilesSupport
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

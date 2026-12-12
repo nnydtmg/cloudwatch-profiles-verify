@@ -1,0 +1,11 @@
+[Unit]
+Description=Load generator for the profiles demo apps
+After=profiles-java.service profiles-python.service profiles-node.service
+
+[Service]
+ExecStartPre=/bin/sleep 15
+ExecStart=/usr/local/bin/profiles-load.sh
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

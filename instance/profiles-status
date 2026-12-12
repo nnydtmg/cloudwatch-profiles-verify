@@ -1,0 +1,20 @@
+#!/bin/bash
+# 検証環境の状態をまとめて表示する
+echo "== services"
+for s in amazon-cloudwatch-agent profiles-java profiles-python profiles-node otelcol-ebpf-profiler profiles-load; do
+  printf '%-26s %s\n' "$s" "$(systemctl is-active "$s")"
+done
+echo "== CloudWatch agent profiles pipeline"
+grep -q 'profiles/otlp' /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.yaml && echo "profiles/otlp: yes" || echo "profiles/otlp: NO"
+echo "== apps (/api/report response time)"
+for p in java:8080 python:8081 node:8082; do
+  rt=${p%%:*}; port=${p##*:}
+  printf '%-7s mode=%-5s %ss\n' "$rt" "$(cat /opt/profiles-demo/$rt/mode 2>/dev/null)" \
+    "$(curl -s -o /dev/null -w '%{time_total}' "http://127.0.0.1:$port/api/report")"
+done
+echo "== ADOT Java profiler"
+journalctl -u profiles-java --no-pager | grep -m1 'Started async-profiler' || echo "not started yet"
+echo "== eBPF profiler (last lines)"
+journalctl -u otelcol-ebpf-profiler --no-pager -n 5
+echo "== mode changes (UTC)"
+tail -n 10 /var/log/profiles-mode.log 2>/dev/null || echo "none"

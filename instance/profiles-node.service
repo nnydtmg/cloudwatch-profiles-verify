@@ -1,0 +1,14 @@
+[Unit]
+Description=CloudWatch Profiles demo app (Node.js, profiled by eBPF)
+After=network-online.target
+
+[Service]
+User=profiles
+WorkingDirectory=/opt/profiles-demo/node
+Environment=PORT=8082
+Environment=PROFILES_SERVICE_NAME=profiles-demo-node
+ExecStart=/usr/local/bin/profiles-node /opt/profiles-demo/node/app.js
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

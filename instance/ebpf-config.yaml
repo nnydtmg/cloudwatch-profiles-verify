@@ -1,0 +1,20 @@
+# OpenTelemetry eBPF profiler -> 同じホストの CloudWatch エージェント
+# PROFILES_SERVICE_NAME 環境変数を持つプロセスにだけ service.name を付ける（ほかは unknown_service）
+receivers:
+  profiling:
+    include_env_vars: PROFILES_SERVICE_NAME
+processors:
+  resource/service_name:
+    attributes:
+      - key: service.name
+        from_attribute: process.environment_variable.PROFILES_SERVICE_NAME
+        action: insert
+exporters:
+  otlp_http:
+    profiles_endpoint: http://localhost:4318/v1development/profiles
+service:
+  pipelines:
+    profiles:
+      receivers: [profiling]
+      processors: [resource/service_name]
+      exporters: [otlp_http]

@@ -1,0 +1,12 @@
+#!/bin/bash
+# 使い方: profiles-mode <java|python|node|all> <slow|fast>
+# 時刻（UTC）を /var/log/profiles-mode.log に残すので、差分ビューで比べる時間帯の確認に使える
+set -euo pipefail
+usage() { echo "usage: profiles-mode <java|python|node|all> <slow|fast>" >&2; exit 2; }
+[ $# -eq 2 ] || usage
+case "$2" in slow|fast) ;; *) usage ;; esac
+case "$1" in all) RUNTIMES="java python node" ;; java|python|node) RUNTIMES=$1 ;; *) usage ;; esac
+for rt in $RUNTIMES; do
+  echo "$2" > "/opt/profiles-demo/$rt/mode"
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $rt -> $2" | tee -a /var/log/profiles-mode.log
+done

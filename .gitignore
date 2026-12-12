@@ -1,0 +1,12 @@
+# 認証情報や環境固有の設定はコミットしない
+.env
+.env.*
+*.pem
+*.key
+credentials
+.aws/
+# 生成物・OS のファイル
+*.zip
+__pycache__/
+*.class
+.DS_Store
